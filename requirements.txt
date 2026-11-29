@@ -6,3 +6,5 @@ scikit-learn==1.7.0
 pandas==2.3.1
 numpy==1.26.4
 joblib==1.5.1
+# scipy comes in through scikit-learn; pinned to the training environment
+scipy==1.16.0
