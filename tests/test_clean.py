@@ -1,7 +1,12 @@
-"""Unit tests for src/clean.py, using listing text copied from data/rent.csv."""
+"""Unit tests for src/clean.py.
+
+Listing text is copied from data/rent.csv. The outlier tests use small
+made-up price tables, since they only need Area, Property_Type and Price.
+"""
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -31,6 +36,13 @@ def test_property_type(name, expected):
     ("Self Contain for rent Lawanson Surulere Lagos", "self contain", 1),
     ("Duplex for rent Lekki Lagos", "duplex", 4),
     ("3 bedroom Flat / Apartment for rent Akoka Yaba Lagos", "flat", 3),
+    # The '1 bedroom mini flat' tag on commercial listings is not a bedroom count
+    ("1 bedroom mini flat Office Space for rent Lekki Phase 1 Lekki Lagos", "office space", 0),
+    ("1 bedroom mini flat Shop for rent Ojuelegba Surulere Lagos", "shop", 0),
+    # A real count on a commercial listing is kept
+    ("2 bedroom Office Space for rent Magodo GRA Magodo Kosofe/Ikosi Lagos", "office space", 2),
+    # Residential mini flats still count as 1 bedroom
+    ("1 bedroom mini flat Flat / Apartment for rent Abijo Ajah Lagos", "mini flat", 1),
 ])
 def test_bedrooms(name, ptype, expected):
     assert clean.bedrooms(name, ptype) == expected
@@ -105,3 +117,84 @@ def test_clean_rules_on_small_frame():
         f"drop prices below N{clean.MIN_ANNUAL_PRICE:,}",
         "drop land",
     ]
+
+
+def _frame(rows):
+    """rows: list of (area, type, price)"""
+    return pd.DataFrame(rows, columns=["Area", "Property_Type", "Price"])
+
+
+def test_trim_removes_outliers_in_a_large_group():
+    prices = [400_000, 450_000, 500_000, 550_000, 600_000] * 5  # 25 normal rows
+    df = _frame([("yaba", "flat", p) for p in prices]
+                + [("yaba", "flat", 75_000), ("yaba", "flat", 90_000_000)])
+    kept, removed = clean.trim_outliers(df)
+    assert len(kept) == 25
+    assert sorted(removed["Price"]) == [75_000, 90_000_000]
+    assert set(removed["source"]) == {"group"}
+    assert dict(zip(removed["Price"], removed["side"])) == {75_000: "low", 90_000_000: "high"}
+
+
+def test_small_group_uses_type_width_around_its_own_median():
+    # 25 cheap mainland mini flats set the type's fence width
+    cheap = [("ikorodu", "mini flat", p) for p in [300_000, 350_000, 400_000, 450_000, 500_000] * 5]
+    # 5 Ikoyi mini flats around N2m, a normal price there, plus one at N75k
+    ikoyi = [("ikoyi", "mini flat", p) for p in [1_800_000, 2_000_000, 2_000_000, 2_200_000, 2_500_000]]
+    df = _frame(cheap + ikoyi + [("ikoyi", "mini flat", 75_000)])
+    kept, removed = clean.trim_outliers(df)
+
+    bounds = clean.outlier_bounds(df).set_index("Area")
+    assert bounds.loc["ikoyi", "source"] == "type"
+    assert bounds.loc["ikorodu", "source"] == "group"
+    # Absolute type fences would sit near N1m and remove every Ikoyi row
+    assert (kept["Area"] == "ikoyi").sum() == 5
+    assert list(removed["Price"]) == [75_000]
+
+
+def test_group_of_one_is_never_trimmed():
+    df = _frame([("ikorodu", "duplex", p) for p in [1e6, 1.2e6, 1.4e6] * 7]
+                + [("badagry", "duplex", 600_000_000)])
+    kept, _ = clean.trim_outliers(df)
+    assert (kept["Area"] == "badagry").sum() == 1
+
+
+def test_zero_iqr_group_falls_back():
+    # 20+ rows, almost all the same price: own IQR is 0, so the type width is used
+    same = [("yaba", "shop", 500_000)] * 22 + [("yaba", "shop", 600_000)]
+    other = [("ikeja", "shop", p) for p in [200_000, 400_000, 600_000, 800_000, 1_000_000] * 5]
+    bounds = clean.outlier_bounds(_frame(same + other)).set_index("Area")
+    assert bounds.loc["yaba", "source"] == "type"
+    kept, _ = clean.trim_outliers(_frame(same + other))
+    assert (kept["Area"] == "yaba").sum() == 23  # 600k is not an outlier
+
+
+def test_log_target_round_trips():
+    raw = pd.DataFrame({
+        "Price": ["400,000 / year", "1,000,000"],
+        "Pid": ["H1190", "90,H2039"],
+        "Property_name": [
+            "1 bedroom mini flat Flat / Apartment for rent Abijo Ajah Lagos",
+            "2 bedroom Flat / Apartment for rent Soluyi Soluyi Gbagada Lagos",
+        ],
+        "Address": ["Fidiso Estate Abijo Ajah Lagos", "Josodat Estate Soluyi Soluyi Gbagada Lagos"],
+    })
+    df, _ = clean.clean(raw)
+    np.testing.assert_allclose(df["log_price"], np.log1p(df["Price"]))
+    np.testing.assert_allclose(np.expm1(df["log_price"]), df["Price"])
+
+
+def test_log_rows_add_up():
+    df, log = clean.clean(pd.read_csv(Path(__file__).resolve().parent.parent / "data" / "rent.csv"))
+    for (_, _, after), (_, before, _) in zip(log, log[1:]):
+        assert after == before
+    assert log[-1][2] == len(df)
+
+
+def test_zero_width_fences_keep_the_row_they_sit_on():
+    # When a type has a single row, its fences have zero width and sit exactly
+    # on that row's price. Comparing in naira (after exp) let float rounding
+    # put the price a hair outside and drop it.
+    prices = [400_000, 1_000_000, 2_700_000, 3_300_000, 7_000_000, 13_000_000, 450_000_000]
+    df = _frame([(f"area{i}", f"type{i}", p) for i, p in enumerate(prices)])
+    kept, removed = clean.trim_outliers(df)
+    assert len(removed) == 0

@@ -13,6 +13,7 @@ import argparse
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +25,13 @@ CLEAN_PATH = ROOT / "data" / "rent_clean.csv"
 # N28,000. These look like monthly, daily, per-sqm or USD prices, and the
 # true annual figure can't be recovered from them.
 MIN_ANNUAL_PRICE = 50_000
+
+# Outlier trim on log(price) within each Area x Property_Type group.
+# Below MIN_GROUP_SIZE rows the quartiles rest on a handful of listings
+# (at n=20, about 5 per quarter), so those groups borrow the type-level
+# fence width, centred on their own median. See outlier_bounds().
+MIN_GROUP_SIZE = 20
+IQR_K = 1.5
 
 # Category text the site puts before "for rent", mapped to our labels.
 # "mini flat" is a separate tag ("1 bedroom mini flat ...") placed before the
@@ -71,6 +79,7 @@ AREA_ALIASES = {
 
 _SIZE_PREFIX = re.compile(r"^[\d.]+\s*(?:bedroom|square meter|square foot|square feet)\s*")
 _BEDROOMS = re.compile(r"(\d+)\s*bedroom")
+_MINI_FLAT_TAG = re.compile(r"\d+\s*bedroom\s+mini flat")
 _PRICE_UNIT = re.compile(r"/\s*(\w+)")
 
 
@@ -123,9 +132,16 @@ def property_type(name: str) -> str:
 
 
 def bedrooms(name: str, ptype: str) -> int:
-    """Bedroom count from the name. Commercial listings keep theirs too
-    ('4 bedroom Commercial Property'); with none stated they get 0."""
-    m = _BEDROOMS.search(str(name).lower())
+    """Bedroom count from the name. Commercial listings keep a real count
+    ('4 bedroom Commercial Property'); with none stated they get 0.
+
+    The site puts a '1 bedroom mini flat' tag on some offices and shops
+    ('1 bedroom mini flat Office Space for rent ...'). For commercial types
+    that tag is not a bedroom count, so it is removed before searching."""
+    text = str(name).lower()
+    if ptype in COMMERCIAL_TYPES:
+        text = _MINI_FLAT_TAG.sub("", text)
+    m = _BEDROOMS.search(text)
     if m:
         return int(m.group(1))
     if ptype in COMMERCIAL_TYPES:
@@ -159,6 +175,83 @@ def area(address: str, known: set[str] | None = None) -> str:
         if hit in known:
             return hit
     return "other"
+
+
+def outlier_bounds(
+    df: pd.DataFrame, min_group: int = MIN_GROUP_SIZE, k: float = IQR_K
+) -> pd.DataFrame:
+    """Price bounds for every (Area, Property_Type) group present in df.
+
+    Fences are Tukey's Q1 - k*IQR and Q3 + k*IQR on log(price). On the log
+    scale the fences are ratios, so a group of N500k flats and a group of
+    N20m duplexes are judged the same way, by how far a price sits from
+    the middle of its group.
+
+    IQR rather than fixed percentiles: a percentile cut removes the same
+    share from every group, even clean ones. IQR fences only remove
+    prices that sit far outside the middle half of their group.
+
+    A group with fewer than min_group rows, or with IQR 0 (most prices
+    identical), can't be trusted for its own quartiles. It borrows the
+    width of its property type's fences, measured from the type median,
+    and centres them on its own median. Using the type's absolute fences
+    instead would judge Ikoyi mini flats (median N2m) against mainland ones
+    (type median N400k) and remove most of them. A group of 1 or 2 rows is
+    never trimmed this way, since its median sits inside its own prices.
+
+    Returns one row per group with columns lo, hi (naira) and source
+    ('group' or 'type').
+    """
+    logp = np.log(df["Price"])
+
+    def fences(s: pd.Series) -> tuple[float, float, float]:
+        q1, q3 = s.quantile([0.25, 0.75])
+        iqr = q3 - q1
+        return q1 - k * iqr, q3 + k * iqr, iqr
+
+    # (lower, upper) fence offsets from each type's median, in log units
+    type_offsets = {}
+    for t, s in logp.groupby(df["Property_Type"]):
+        lo, hi, _ = fences(s)
+        med = s.median()
+        type_offsets[t] = (lo - med, hi - med)
+
+    rows = []
+    for (area_, ptype), s in logp.groupby([df["Area"], df["Property_Type"]]):
+        lo, hi, iqr = fences(s)
+        source = "group"
+        if len(s) < min_group or iqr == 0:
+            lo_off, hi_off = type_offsets[ptype]
+            med = s.median()
+            lo, hi, source = med + lo_off, med + hi_off, "type"
+        rows.append({
+            "Area": area_, "Property_Type": ptype, "n": len(s),
+            "log_lo": lo, "log_hi": hi,
+            "lo": float(np.exp(lo)), "hi": float(np.exp(hi)), "source": source,
+        })
+    return pd.DataFrame(rows)
+
+
+def trim_outliers(
+    df: pd.DataFrame, min_group: int = MIN_GROUP_SIZE, k: float = IQR_K
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split df into (kept, removed) using outlier_bounds().
+
+    removed has extra columns lo, hi, source and side ('low' or 'high').
+
+    The comparison is done in log units. Converting the fences back to
+    naira first lets float rounding push a price just outside fences that
+    are exactly on it (a group of one), and drop it.
+    """
+    bounds = outlier_bounds(df, min_group, k)
+    merged = df.merge(bounds.drop(columns="n"), on=["Area", "Property_Type"], how="left")
+    merged.index = df.index
+    logp = np.log(merged["Price"])
+    low = logp < merged["log_lo"]
+    high = logp > merged["log_hi"]
+    removed = merged[low | high].drop(columns=["log_lo", "log_hi"])
+    removed["side"] = np.where(low[low | high], "low", "high")
+    return df[~(low | high)].copy(), removed
 
 
 def clean(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, int, int]]]:
@@ -211,9 +304,21 @@ def clean(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, int, int]]]:
     known = {a for a in known if a.replace(" ", "").replace("/", "").isalpha()}
     df["Area"] = df["Address"].map(lambda a: area(a, known))
 
+    # Both fence types are applied in one pass; the log splits the removals.
+    kept, removed = trim_outliers(df)
+    n_group = int((removed["source"] == "group").sum())
+    log.append((f"trim outliers, group fences (n >= {MIN_GROUP_SIZE})", len(df), len(df) - n_group))
+    log.append((f"trim outliers, type fences (n < {MIN_GROUP_SIZE})", len(df) - n_group, len(kept)))
+    df = kept
+
+    # Model target. Prices are right-skewed (most listings under N3m, a few
+    # in the hundreds of millions), so models train on log1p(Price).
+    # Predictions must be converted back to naira with np.expm1.
+    df["log_price"] = np.log1p(df["Price"])
+
     cols = [
-        "Pid", "Pid_extra", "Property_name", "Address", "Price", "Price_unit",
-        "Price_has_unit", "Property_Type", "No_of_Bedrooms", "Area",
+        "Pid", "Pid_extra", "Property_name", "Address", "Price", "log_price",
+        "Price_unit", "Price_has_unit", "Property_Type", "No_of_Bedrooms", "Area",
     ]
     return df[cols].reset_index(drop=True), log
 
@@ -228,9 +333,9 @@ def main() -> None:
         raise SystemExit(f"{args.input} not found. See the Kaggle dataset in the README.")
 
     df, log = clean(pd.read_csv(args.input))
-    print(f"{'rule':<36}{'before':>8}{'after':>8}{'removed':>9}")
+    print(f"{'rule':<42}{'before':>8}{'after':>8}{'removed':>9}")
     for rule, before, after in log:
-        print(f"{rule:<36}{before:>8,}{after:>8,}{before - after:>9,}")
+        print(f"{rule:<42}{before:>8,}{after:>8,}{before - after:>9,}")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(args.output, index=False)
