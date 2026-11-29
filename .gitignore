@@ -1,13 +1,21 @@
-# Python ignores
-__pycache__/
-
-# Jupyter / notebooks
-*.ipynb_checkpoints
-
-# Folders
-client/
-model/
-server/
-
+# Data (not in the repo, see data/README.md)
 rent.csv
 rent_clean.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

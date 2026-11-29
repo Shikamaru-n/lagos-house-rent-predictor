@@ -183,8 +183,8 @@ def test_log_target_round_trips():
     np.testing.assert_allclose(np.expm1(df["log_price"]), df["Price"])
 
 
-def test_log_rows_add_up():
-    df, log = clean.clean(pd.read_csv(Path(__file__).resolve().parent.parent / "data" / "rent.csv"))
+def test_log_rows_add_up(raw_rent):
+    df, log = clean.clean(raw_rent)
     for (_, _, after), (_, before, _) in zip(log, log[1:]):
         assert after == before
     assert log[-1][2] == len(df)
@@ -214,9 +214,8 @@ def test_floor_area(name, expected):
         assert got == pytest.approx(expected)
 
 
-def test_clean_without_trim_keeps_step_2_rows():
-    raw = pd.read_csv(Path(__file__).resolve().parent.parent / "data" / "rent.csv")
-    untrimmed, log = clean.clean(raw, trim_k=None)
-    trimmed, _ = clean.clean(raw)
+def test_clean_without_trim_keeps_step_2_rows(raw_rent):
+    untrimmed, log = clean.clean(raw_rent, trim_k=None)
+    trimmed, _ = clean.clean(raw_rent)
     assert not any(rule.startswith("trim") for rule, _, _ in log)
     assert len(untrimmed) == log[-1][2] > len(trimmed)

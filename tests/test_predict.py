@@ -78,12 +78,9 @@ def test_labels():
     assert predict.area_label("kosofe/ikosi") == "Kosofe/Ikosi (Magodo, Alapere, Ketu)"
 
 
-def test_aliases_appear_in_addresses():
+def test_aliases_appear_in_addresses(raw_rent):
     """Each alias must appear in at least 20 of that area's addresses."""
-    path = ROOT / "data" / "rent.csv"
-    if not path.exists():
-        pytest.skip("data/rent.csv not present")
-    df, _ = clean.clean(pd.read_csv(path), trim_k=None)
+    df, _ = clean.clean(raw_rent, trim_k=None)
     text = df["Address"].str.lower().str.replace(r"[^a-z ]", " ", regex=True)
     for area, aliases in predict.AREA_ALIASES.items():
         in_area = text[df["Area"] == area]

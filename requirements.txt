@@ -1,5 +1,8 @@
-streamlit
-numpy
-pandas
-scikit-learn
-joblib
+# What the app needs to run (Streamlit Cloud installs this file).
+# scikit-learn, pandas and numpy match the versions stored in
+# models/model.joblib (bundle["versions"]). The model was trained on Python 3.12.
+streamlit==1.46.1
+scikit-learn==1.7.0
+pandas==2.3.1
+numpy==1.26.4
+joblib==1.5.1
