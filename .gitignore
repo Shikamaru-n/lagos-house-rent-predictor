@@ -10,3 +10,4 @@ model/
 server/
 
 rent.csv
+rent_clean.csv
