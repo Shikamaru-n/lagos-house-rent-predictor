@@ -80,6 +80,8 @@ AREA_ALIASES = {
 _SIZE_PREFIX = re.compile(r"^[\d.]+\s*(?:bedroom|square meter|square foot|square feet)\s*")
 _BEDROOMS = re.compile(r"(\d+)\s*bedroom")
 _MINI_FLAT_TAG = re.compile(r"\d+\s*bedroom\s+mini flat")
+_FLOOR_AREA = re.compile(r"([\d.]+)\s*square\s+(meter|foot|feet)")
+SQFT_PER_SQM = 10.7639
 _PRICE_UNIT = re.compile(r"/\s*(\w+)")
 
 
@@ -147,6 +149,19 @@ def bedrooms(name: str, ptype: str) -> int:
     if ptype in COMMERCIAL_TYPES:
         return 0
     return DEFAULT_BEDROOMS[ptype]
+
+
+def floor_area_sqm(name: str) -> float:
+    """'170.0 square meter Commercial Property ...' -> 170.0. NaN if absent.
+
+    Only the listing name is used. The numbers in Pid_extra are not
+    reliable sizes: on homes they include values like 24, 36 and 500,000.
+    """
+    m = _FLOOR_AREA.search(str(name).lower())
+    if not m:
+        return np.nan
+    value = float(m.group(1))
+    return value if m.group(2) == "meter" else value / SQFT_PER_SQM
 
 
 def _area_from_words(words: list[str]) -> str | None:
@@ -254,8 +269,15 @@ def trim_outliers(
     return df[~(low | high)].copy(), removed
 
 
-def clean(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, int, int]]]:
-    """Return the cleaned listings and a log of (rule, rows before, rows after)."""
+def clean(
+    raw: pd.DataFrame, trim_k: float | None = IQR_K
+) -> tuple[pd.DataFrame, list[tuple[str, int, int]]]:
+    """Return the cleaned listings and a log of (rule, rows before, rows after).
+
+    trim_k=None skips the outlier trim. Training uses that: it splits the
+    data first, then trims only the training part (see src/train.py), so
+    test rows are scored untrimmed.
+    """
     log: list[tuple[str, int, int]] = []
 
     def step(rule: str, before: pd.DataFrame, after: pd.DataFrame) -> pd.DataFrame:
@@ -303,13 +325,15 @@ def clean(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, int, int]]]:
     known = set(first_pass) - {"other"}
     known = {a for a in known if a.replace(" ", "").replace("/", "").isalpha()}
     df["Area"] = df["Address"].map(lambda a: area(a, known))
+    df["Floor_area_sqm"] = df["Property_name"].map(floor_area_sqm)
 
-    # Both fence types are applied in one pass; the log splits the removals.
-    kept, removed = trim_outliers(df)
-    n_group = int((removed["source"] == "group").sum())
-    log.append((f"trim outliers, group fences (n >= {MIN_GROUP_SIZE})", len(df), len(df) - n_group))
-    log.append((f"trim outliers, type fences (n < {MIN_GROUP_SIZE})", len(df) - n_group, len(kept)))
-    df = kept
+    if trim_k is not None:
+        # Both fence types are applied in one pass; the log splits the removals.
+        kept, removed = trim_outliers(df, k=trim_k)
+        n_group = int((removed["source"] == "group").sum())
+        log.append((f"trim outliers, group fences (n >= {MIN_GROUP_SIZE})", len(df), len(df) - n_group))
+        log.append((f"trim outliers, type fences (n < {MIN_GROUP_SIZE})", len(df) - n_group, len(kept)))
+        df = kept
 
     # Model target. Prices are right-skewed (most listings under N3m, a few
     # in the hundreds of millions), so models train on log1p(Price).
@@ -319,6 +343,7 @@ def clean(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, int, int]]]:
     cols = [
         "Pid", "Pid_extra", "Property_name", "Address", "Price", "log_price",
         "Price_unit", "Price_has_unit", "Property_Type", "No_of_Bedrooms", "Area",
+        "Floor_area_sqm",
     ]
     return df[cols].reset_index(drop=True), log
 

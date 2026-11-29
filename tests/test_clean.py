@@ -198,3 +198,25 @@ def test_zero_width_fences_keep_the_row_they_sit_on():
     df = _frame([(f"area{i}", f"type{i}", p) for i, p in enumerate(prices)])
     kept, removed = clean.trim_outliers(df)
     assert len(removed) == 0
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("170.0 square meter Commercial Property for rent Coker Road Shasha Alimosho Lagos", 170.0),
+    ("75000.0 square foot Commercial Property for rent Bye pass Ilupeju Ilupeju Lagos",
+     75000.0 / clean.SQFT_PER_SQM),
+    ("Office Space for rent Awolowo Road Ikoyi Lagos", None),
+])
+def test_floor_area(name, expected):
+    got = clean.floor_area_sqm(name)
+    if expected is None:
+        assert np.isnan(got)
+    else:
+        assert got == pytest.approx(expected)
+
+
+def test_clean_without_trim_keeps_step_2_rows():
+    raw = pd.read_csv(Path(__file__).resolve().parent.parent / "data" / "rent.csv")
+    untrimmed, log = clean.clean(raw, trim_k=None)
+    trimmed, _ = clean.clean(raw)
+    assert not any(rule.startswith("trim") for rule, _, _ in log)
+    assert len(untrimmed) == log[-1][2] > len(trimmed)
