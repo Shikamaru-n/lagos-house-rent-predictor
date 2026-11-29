@@ -1,54 +1,84 @@
+import sys
+from pathlib import Path
+
 import streamlit as st
-import numpy as np
-import pandas as pd
-import joblib
 
-# Load model and related data
-model = joblib.load('Lagos_house_price_model.pkl')
-feature_columns = joblib.load('feature_columns.pkl')
-
-property_types = ['flat', 'duplex', 'bungalow', 'mini flat', 'office space', 'shop', 'house', 'commercial property', 'self contain']
-
-areas = ['ajah', 'apapa', 'festac', 'gbagada', 'ikeja', 'ikorodu', 'ikoyi','ilupeju', 'isolo', 'lekki', 'maryland', 'oshodi', 'other','surulere', 'victoria island', 'yaba']
-
-bedrooms = list(range(0, 11))
-
-# pd.get_dummies(drop_first=True) dropped these, so they are the all-zero rows
-BASELINE_PROPERTY_TYPE = 'bungalow'
-BASELINE_AREA = 'ajah'
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+import predict  # noqa: E402
 
 
-def set_one_hot(x, prefix, value, baseline):
-    """Set the one-hot column for value. The baseline has no column."""
-    if value == baseline:
-        return
-    col = f'{prefix}_{value}'
-    if col not in feature_columns:
-        raise ValueError(f'{col!r} is not a trained feature column')
-    x[feature_columns.index(col)] = 1
+@st.cache_resource
+def load_bundle():
+    return predict.load_bundle()
 
 
-def build_features(n_bedrooms, property_type, area):
-    """Build a one-row input that matches the training columns."""
-    x = np.zeros(len(feature_columns))
-    x[feature_columns.index('No_of_Bedrooms')] = n_bedrooms
-    set_one_hot(x, 'Property_Type', property_type.lower(), BASELINE_PROPERTY_TYPE)
-    set_one_hot(x, 'Area', area.lower(), BASELINE_AREA)
-    return pd.DataFrame([x], columns=feature_columns)
-
+bundle = load_bundle()
 
 st.title("🏠 Lagos House Rent Predictor")
+st.write("Estimate the annual rent for a property in Lagos from its type, area and size.")
 
-# User inputs
-selected_bedrooms = st.selectbox("Number of Bedrooms", bedrooms)
-selected_property_type = st.selectbox("Property Type", property_types)
-selected_area = st.selectbox("Location (Area)", areas)
+property_type = st.selectbox(
+    "Property type", predict.property_types(bundle),
+    format_func=predict.type_label, key="property_type",
+)
+area = st.selectbox(
+    "Area", predict.areas(bundle),
+    format_func=predict.area_label, key="area",
+)
 
-if st.button("Predict Price"):
-    input_df = build_features(selected_bedrooms, selected_property_type, selected_area)
+commercial = predict.is_commercial(property_type)
+bedrooms = 0
+floor_area = None
+if commercial:
+    floor_area = st.number_input(
+        "Floor area in square metres (optional)",
+        min_value=1.0, max_value=100_000.0, value=None, step=10.0, key="floor_area",
+    )
+else:
+    bedrooms = st.selectbox("Bedrooms", list(range(1, 11)), index=1, key="bedrooms")
 
-    # Predict
-    prediction = model.predict(input_df)[0]
+if st.button("Estimate rent"):
+    result = predict.estimate(bundle, bedrooms, property_type, area, floor_area)
+    coverage = predict.range_coverage_pct(bundle, property_type)
 
-    # Display result
-    st.success(f"Estimated Annual Rent Price: ₦{int(prediction):,}")
+    st.metric("Estimated annual rent", predict.naira(result["estimate"]))
+    st.write(
+        f"Most similar listings rent for between **{predict.naira(result['low'])}** "
+        f"and **{predict.naira(result['high'])}** a year."
+    )
+    st.caption(
+        f"This is a rough range, not a guarantee. When the model was tested on "
+        f"listings it hadn't seen, about {round(coverage / 10):.0f} in 10 real rents "
+        f"fell inside it."
+    )
+
+    label = f"{predict.type_label(property_type).lower()} listings in {area.title()}"
+    info = predict.group_info(bundle, property_type, area)
+    if info is None:
+        st.warning(f"There are no {label} in the data, so the estimate leans on other areas and types.")
+    else:
+        listings = "listing" if info["n"] == 1 else "listings"
+        st.write(
+            f"Median rent for {label}: **{predict.naira(info['median'])}** a year, "
+            f"from {info['n']:,} {listings}."
+        )
+        if info["n"] < predict.SMALL_GROUP:
+            st.warning(
+                f"Only {info['n']} {listings} for this type and area, "
+                f"so the median and the estimate are less certain."
+            )
+
+    if commercial:
+        st.warning(
+            "Estimates for offices, shops and commercial property are much less reliable. "
+            f"In testing, the typical error for these was about "
+            f"{predict.typical_error_pct(bundle, 'commercial'):.0f}%, "
+            f"against about {predict.typical_error_pct(bundle, 'homes'):.0f}% for homes."
+        )
+
+st.divider()
+st.caption(
+    f"Data: the Kaggle dataset [Investigating Housing Prices in Lagos, Nigeria]({predict.KAGGLE_URL}). "
+    f"Date of listings unknown. The model was trained on {bundle['n_train_rows']:,} listings after cleaning. "
+    "Figures are rounded to the nearest ₦10,000 below ₦1m and the nearest ₦100,000 above."
+)

@@ -1,0 +1,4 @@
+# Training and tests: python src/train.py, pytest -q
+-r requirements.txt
+lightgbm==4.7.0
+pytest==9.2.0
